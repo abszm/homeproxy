@@ -1,10 +1,10 @@
 #!/bin/sh
 # HomeProxy 官方原版：25 个规则集 + DNS 配置脚本
 #
-# 脚本写四样：25 个远程规则集、路由规则、DNS 服务器、DNS 规则，外加
-# custom 模式的基础设置。路由节点由你自己在 LuCI 里手动创建：路由规则
-# 的直连类已定好，其余规则的出站指向你的路由节点（只有一个时自动绑，
-# 多个时在 LuCI 路由规则页逐条选），再选默认出站，保存并应用。
+# 先在 LuCI 里添加好你的节点，再跑脚本：脚本里不预置任何节点信息，
+# 只读你已添加的节点并列出来，让你选 ai / social / media / proxy
+# 四组规则各走哪个节点，然后自动建路由节点并写好 25 个规则集、
+# 6 条路由规则、DNS 服务器和 DNS 规则。重跑时默认用上次选的节点。
 #
 # 25 个规则集（经默认出站下载，每天更新）：
 #   私有：geosite-private、geoip-private
@@ -38,13 +38,15 @@
 #   HP_NO_RESTART=1 加在命令前：只写配置不重启。
 #
 # 注意：
-#   - 重跑只重写脚本自己的规则集/路由规则/DNS，并清掉旧版本脚本建的
-#     ai/social/media/proxy 路由节点和域名规则；你手动建的路由节点、
-#     路由规则、节点本身、访问控制都不动。写之前自动备份。
-#   - 还没手动建路由节点/没选默认出站时脚本不重启服务。
+#   - 重跑只重写脚本自己的规则集/路由规则/DNS/路由节点；你手动建的
+#     路由规则、节点本身、访问控制都不动，已有路由节点绑了所选节点
+#     时直接复用。写之前自动备份。
+#   - 非交互运行须用环境变量指定节点（section 名、标签或序号）：
+#     HP_AI_NODE / HP_SOCIAL_NODE / HP_MEDIA_NODE / HP_PROXY_NODE；
+#     没指定且没有上次的选择时脚本报错退出，不会自己乱分配。
 set -u
 
-SCRIPT_VERSION="2026.12.18-6"
+SCRIPT_VERSION="2026.12.18-8"
 CFG="${HP_CFG:-/etc/config/homeproxy}"
 INIT="${HP_INIT:-/etc/init.d/homeproxy}"
 
@@ -91,7 +93,7 @@ do_update() {
 # 清脚本自己写的东西：25 个规则集、DNS 服务器/规则、旧版的四分组节点和域名规则。
 # 你手动建的（LuCI 生成的 cfg 开头 section）不动。
 clean_script_sections() {
-	for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.(hp_rs_|rs_geosite_cn|dns_china|dns_proxy|dr_|rr_|rn_ai|rn_social|rn_media|rn_proxy)[^.=]*=/ {print $2}'); do
+	for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.(hp_rs_|rs_geosite_cn|dns_china|dns_proxy|dr_|rr_|rn_[^.=]*)[^.=]*=/ {print $2}'); do
 		uci -q delete "homeproxy.$s"
 	done
 }
@@ -154,14 +156,138 @@ esac
 
 say "HomeProxy 规则集配置脚本 $SCRIPT_VERSION"
 
-# 保留你手动选的默认出站（指向还存在的路由节点时）
-OLD_DEFAULT=$(uci -q get homeproxy.routing.default_outbound 2>/dev/null)
-case "$OLD_DEFAULT" in
-	''|nil|direct-out|rn_ai|rn_social|rn_media|rn_proxy) OLD_DEFAULT='nil' ;;
-	*)
-		[ "$(uci -q get "homeproxy.$OLD_DEFAULT" 2>/dev/null)" = "routing_node" ] || OLD_DEFAULT='nil'
-		;;
-esac
+# ---- 读取已有节点，让用户选每组规则走哪个节点 ----
+NODES=""
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=node$/ {print $2}'); do
+	NODES="$NODES $s"
+done
+[ -n "$NODES" ] || die "还没添加节点。先去 LuCI 添加节点，再跑脚本"
+NODE_COUNT=0
+for s in $NODES; do NODE_COUNT=$((NODE_COUNT + 1)); done
+
+node_label() {
+	l=$(uci -q get "homeproxy.$1.label" 2>/dev/null)
+	[ -n "$l" ] && echo "$l" || echo "$1"
+}
+node_at() { # $1 = 序号
+	i=0
+	for s in $NODES; do
+		i=$((i + 1))
+		[ "$i" -eq "$1" ] && { echo "$s"; return; }
+	done
+}
+resolve_node() { # $1 = section/标签/序号，输出 section，找不到输出空
+	for s in $NODES; do
+		[ "$s" = "$1" ] && { echo "$s"; return; }
+		[ "$(node_label "$s")" = "$1" ] && { echo "$s"; return; }
+	done
+	case "$1" in
+		''|*[!0-9]*) ;;
+		*) [ "$1" -ge 1 ] && [ "$1" -le "$NODE_COUNT" ] && node_at "$1" ;;
+	esac
+}
+prev_node() { # $1 = 分组，输出上次该组选的节点 section
+	case "$1" in
+		ai) rr=rr_03_ai_rs ;;
+		social) rr=rr_04_social_rs ;;
+		media) rr=rr_05_media_rs ;;
+		proxy) rr=rr_06_geolocation_notcn ;;
+	esac
+	rn=$(uci -q get "homeproxy.$rr.outbound" 2>/dev/null)
+	if [ -n "$rn" ]; then
+		n=$(uci -q get "homeproxy.$rn.node" 2>/dev/null)
+		[ -n "$n" ] && resolve_node "$n" && return
+	fi
+	n=$(uci -q get "homeproxy.rn_$1.node" 2>/dev/null)
+	[ -n "$n" ] && resolve_node "$n"
+}
+choose_node() { # $1 = 分组，$2 = 环境变量值
+	if [ -n "$2" ]; then
+		v=$(resolve_node "$2")
+		[ -n "$v" ] || die "$1 指定的节点不存在: $2"
+		echo "$v"
+		return
+	fi
+	prev=$(prev_node "$1")
+	if [ "${HP_NONINTERACTIVE:-0}" = "1" ] || [ ! -r /dev/tty ]; then
+		[ -n "$prev" ] || die "$1 还没选节点：交互运行选择，或用 HP_$(echo "$1" | tr 'a-z' 'A-Z')_NODE 指定"
+		echo "$prev"
+		return
+	fi
+	{
+		echo ""
+		if [ -n "$prev" ]; then
+			echo "选择 $1 走哪个节点（直接回车用上次的 $(node_label "$prev")）："
+		else
+			echo "选择 $1 走哪个节点："
+		fi
+		i=0
+		for s in $NODES; do
+			i=$((i + 1))
+			echo "  $i) $(node_label "$s") [$(uci -q get "homeproxy.$s.type" 2>/dev/null) $(uci -q get "homeproxy.$s.address" 2>/dev/null):$(uci -q get "homeproxy.$s.port" 2>/dev/null)]"
+		done
+		printf "%s 节点序号: " "$1"
+	} >/dev/tty
+	read ans </dev/tty || ans=""
+	if [ -z "$ans" ]; then
+		[ -n "$prev" ] || die "$1 没选节点，已退出，配置未改动"
+		echo "$prev"
+		return
+	fi
+	v=$(resolve_node "$ans")
+	[ -n "$v" ] || die "$1 选的节点不存在: $ans"
+	echo "$v"
+}
+AI_NODE=$(choose_node ai "${HP_AI_NODE:-}") || exit 1
+SOCIAL_NODE=$(choose_node social "${HP_SOCIAL_NODE:-}") || exit 1
+MEDIA_NODE=$(choose_node media "${HP_MEDIA_NODE:-}") || exit 1
+PROXY_NODE=$(choose_node proxy "${HP_PROXY_NODE:-}") || exit 1
+say "节点分配：ai -> $(node_label "$AI_NODE")，social -> $(node_label "$SOCIAL_NODE")，media -> $(node_label "$MEDIA_NODE")，proxy -> $(node_label "$PROXY_NODE")"
+
+# 每组一个路由节点；多组选同一节点时共用一个（同节点多路由节点会冲突）；
+# 已有路由节点绑了所选节点时直接复用。
+rn_for() { # $1 = 节点 section，输出路由节点 section
+	for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=routing_node$/ {print $2}'); do
+		case "$s" in rn_ai|rn_social|rn_media|rn_proxy) continue ;; esac
+		if [ "$(uci -q get "homeproxy.$s.node" 2>/dev/null)" = "$1" ]; then
+			echo "$s"
+			return
+		fi
+	done
+	echo "rn_$(printf %s "$1" | tr -c 'A-Za-z0-9_' '_')"
+}
+RN_AI=$(rn_for "$AI_NODE")
+RN_SOCIAL=$(rn_for "$SOCIAL_NODE")
+RN_MEDIA=$(rn_for "$MEDIA_NODE")
+RN_PROXY=$(rn_for "$PROXY_NODE")
+rn_label() { # $1 = 路由节点 section，输出共用它的分组名
+	groups=""
+	[ "$RN_AI" = "$1" ] && groups="$groups ai"
+	[ "$RN_SOCIAL" = "$1" ] && groups="$groups social"
+	[ "$RN_MEDIA" = "$1" ] && groups="$groups media"
+	[ "$RN_PROXY" = "$1" ] && groups="$groups proxy"
+	echo "$groups" | sed 's/^ //; s/ /+/g'
+}
+rn_node() { # $1 = 路由节点 section，输出它绑的节点
+	[ "$RN_AI" = "$1" ] && { echo "$AI_NODE"; return; }
+	[ "$RN_SOCIAL" = "$1" ] && { echo "$SOCIAL_NODE"; return; }
+	[ "$RN_MEDIA" = "$1" ] && { echo "$MEDIA_NODE"; return; }
+	echo "$PROXY_NODE"
+}
+RN_BATCH=""
+SEEN_RNS=""
+for rn in "$RN_AI" "$RN_SOCIAL" "$RN_MEDIA" "$RN_PROXY"; do
+	case " $SEEN_RNS " in *" $rn "*) continue ;; esac
+	SEEN_RNS="$SEEN_RNS $rn"
+	RN_BATCH="$RN_BATCH
+set homeproxy.$rn='routing_node'
+set homeproxy.$rn.label='$(rn_label "$rn")'
+set homeproxy.$rn.enabled='1'
+set homeproxy.$rn.node='$(rn_node "$rn")'
+set homeproxy.$rn.domain_resolver='default-dns'
+set homeproxy.$rn.domain_strategy='prefer_ipv4'
+set homeproxy.$rn.outbound=''"
+done
 
 TS=$(date +%Y%m%d%H%M%S)
 BAK="$CFG.bak.$TS"
@@ -175,39 +301,11 @@ rollback() {
 	exit 1
 }
 
-# 路由规则出站：保留上次选的；没选过且只有一个手动路由节点时自动绑它
-MANUAL_RNS=""
-for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=routing_node$/ {print $2}'); do
-	case "$s" in
-		rn_ai|rn_social|rn_media|rn_proxy) ;;
-		*) MANUAL_RNS="$MANUAL_RNS $s" ;;
-	esac
+# 清脚本旧配置，但保留要复用的路由节点
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.(hp_rs_|rs_geosite_cn|dns_china|dns_proxy|dr_|rr_|rn_[^.=]*)[^.=]*=/ {print $2}'); do
+	case " $SEEN_RNS " in *" $s "*) continue ;; esac
+	uci -q delete "homeproxy.$s"
 done
-MANUAL_RN_COUNT=0
-MANUAL_RN_FIRST=""
-for s in $MANUAL_RNS; do
-	MANUAL_RN_COUNT=$((MANUAL_RN_COUNT + 1))
-	[ -z "$MANUAL_RN_FIRST" ] && MANUAL_RN_FIRST="$s"
-done
-pick_outbound() {
-	for old in "$@"; do
-		if [ -n "$old" ] && [ "$(uci -q get "homeproxy.$old" 2>/dev/null)" = "routing_node" ]; then
-			echo "$old"
-			return
-		fi
-	done
-	if [ "$MANUAL_RN_COUNT" -eq 1 ]; then
-		echo "$MANUAL_RN_FIRST"
-	else
-		echo ""
-	fi
-}
-RR_AI_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_03_ai_rs.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_07_ai_rs.outbound 2>/dev/null)")
-RR_SOCIAL_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_04_social_rs.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_09_social_rs.outbound 2>/dev/null)")
-RR_MEDIA_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_05_media_rs.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_12_media_rs.outbound 2>/dev/null)")
-RR_PROXY_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_06_geolocation_notcn.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_16_geolocation_notcn.outbound 2>/dev/null)")
-
-clean_script_sections
 
 uci batch <<UCI_BATCH
 set homeproxy.config.main_node='nil'
@@ -223,7 +321,7 @@ set homeproxy.routing.endpoint_independent_nat='1'
 set homeproxy.routing.udp_timeout='300'
 set homeproxy.routing.bypass_cn_traffic='1'
 set homeproxy.routing.domain_strategy=''
-set homeproxy.routing.default_outbound='$OLD_DEFAULT'
+set homeproxy.routing.default_outbound='$RN_PROXY'
 set homeproxy.routing.default_outbound_dns='default-dns'
 set homeproxy.dns.default_strategy='prefer_ipv4'
 set homeproxy.dns.default_server='dns_proxy'
@@ -232,13 +330,14 @@ set homeproxy.dns.disable_cache_expire='0'
 set homeproxy.dns.client_subnet=''
 set homeproxy.dns.cache_file_store_rdrc='0'
 set homeproxy.dns.cache_file_rdrc_timeout=''
+$RN_BATCH
 set homeproxy.hp_rs_gs_private='ruleset'
 set homeproxy.hp_rs_gs_private.label='geosite-private'
 set homeproxy.hp_rs_gs_private.enabled='1'
 set homeproxy.hp_rs_gs_private.type='remote'
 set homeproxy.hp_rs_gs_private.format='binary'
 set homeproxy.hp_rs_gs_private.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-private.srs'
-set homeproxy.hp_rs_gs_private.outbound=''
+set homeproxy.hp_rs_gs_private.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_private.update_interval='1d'
 set homeproxy.hp_rs_gi_private='ruleset'
 set homeproxy.hp_rs_gi_private.label='geoip-private'
@@ -246,7 +345,7 @@ set homeproxy.hp_rs_gi_private.enabled='1'
 set homeproxy.hp_rs_gi_private.type='remote'
 set homeproxy.hp_rs_gi_private.format='binary'
 set homeproxy.hp_rs_gi_private.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geoip@rule-set/geoip-private.srs'
-set homeproxy.hp_rs_gi_private.outbound=''
+set homeproxy.hp_rs_gi_private.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gi_private.update_interval='1d'
 set homeproxy.hp_rs_gs_cat_games_cn='ruleset'
 set homeproxy.hp_rs_gs_cat_games_cn.label='geosite-category-games@cn'
@@ -254,7 +353,7 @@ set homeproxy.hp_rs_gs_cat_games_cn.enabled='1'
 set homeproxy.hp_rs_gs_cat_games_cn.type='remote'
 set homeproxy.hp_rs_gs_cat_games_cn.format='binary'
 set homeproxy.hp_rs_gs_cat_games_cn.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-category-games%40cn.srs'
-set homeproxy.hp_rs_gs_cat_games_cn.outbound=''
+set homeproxy.hp_rs_gs_cat_games_cn.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_cat_games_cn.update_interval='1d'
 set homeproxy.hp_rs_gs_cat_game_dl='ruleset'
 set homeproxy.hp_rs_gs_cat_game_dl.label='geosite-category-game-platforms-download'
@@ -262,7 +361,7 @@ set homeproxy.hp_rs_gs_cat_game_dl.enabled='1'
 set homeproxy.hp_rs_gs_cat_game_dl.type='remote'
 set homeproxy.hp_rs_gs_cat_game_dl.format='binary'
 set homeproxy.hp_rs_gs_cat_game_dl.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-category-game-platforms-download.srs'
-set homeproxy.hp_rs_gs_cat_game_dl.outbound=''
+set homeproxy.hp_rs_gs_cat_game_dl.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_cat_game_dl.update_interval='1d'
 set homeproxy.hp_rs_gs_cat_public_tracker='ruleset'
 set homeproxy.hp_rs_gs_cat_public_tracker.label='geosite-category-public-tracker'
@@ -270,7 +369,7 @@ set homeproxy.hp_rs_gs_cat_public_tracker.enabled='1'
 set homeproxy.hp_rs_gs_cat_public_tracker.type='remote'
 set homeproxy.hp_rs_gs_cat_public_tracker.format='binary'
 set homeproxy.hp_rs_gs_cat_public_tracker.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-category-public-tracker.srs'
-set homeproxy.hp_rs_gs_cat_public_tracker.outbound=''
+set homeproxy.hp_rs_gs_cat_public_tracker.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_cat_public_tracker.update_interval='1d'
 set homeproxy.hp_rs_gs_cat_ai_cn='ruleset'
 set homeproxy.hp_rs_gs_cat_ai_cn.label='geosite-category-ai-cn'
@@ -278,7 +377,7 @@ set homeproxy.hp_rs_gs_cat_ai_cn.enabled='1'
 set homeproxy.hp_rs_gs_cat_ai_cn.type='remote'
 set homeproxy.hp_rs_gs_cat_ai_cn.format='binary'
 set homeproxy.hp_rs_gs_cat_ai_cn.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-category-ai-cn.srs'
-set homeproxy.hp_rs_gs_cat_ai_cn.outbound=''
+set homeproxy.hp_rs_gs_cat_ai_cn.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_cat_ai_cn.update_interval='1d'
 set homeproxy.hp_rs_gs_xai='ruleset'
 set homeproxy.hp_rs_gs_xai.label='geosite-xai'
@@ -286,7 +385,7 @@ set homeproxy.hp_rs_gs_xai.enabled='1'
 set homeproxy.hp_rs_gs_xai.type='remote'
 set homeproxy.hp_rs_gs_xai.format='binary'
 set homeproxy.hp_rs_gs_xai.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-xai.srs'
-set homeproxy.hp_rs_gs_xai.outbound=''
+set homeproxy.hp_rs_gs_xai.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_xai.update_interval='1d'
 set homeproxy.hp_rs_gs_openai='ruleset'
 set homeproxy.hp_rs_gs_openai.label='geosite-openai'
@@ -294,7 +393,7 @@ set homeproxy.hp_rs_gs_openai.enabled='1'
 set homeproxy.hp_rs_gs_openai.type='remote'
 set homeproxy.hp_rs_gs_openai.format='binary'
 set homeproxy.hp_rs_gs_openai.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-openai.srs'
-set homeproxy.hp_rs_gs_openai.outbound=''
+set homeproxy.hp_rs_gs_openai.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_openai.update_interval='1d'
 set homeproxy.hp_rs_gs_bing='ruleset'
 set homeproxy.hp_rs_gs_bing.label='geosite-bing'
@@ -302,7 +401,7 @@ set homeproxy.hp_rs_gs_bing.enabled='1'
 set homeproxy.hp_rs_gs_bing.type='remote'
 set homeproxy.hp_rs_gs_bing.format='binary'
 set homeproxy.hp_rs_gs_bing.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-bing.srs'
-set homeproxy.hp_rs_gs_bing.outbound=''
+set homeproxy.hp_rs_gs_bing.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_bing.update_interval='1d'
 set homeproxy.hp_rs_gs_anthropic='ruleset'
 set homeproxy.hp_rs_gs_anthropic.label='geosite-anthropic'
@@ -310,7 +409,7 @@ set homeproxy.hp_rs_gs_anthropic.enabled='1'
 set homeproxy.hp_rs_gs_anthropic.type='remote'
 set homeproxy.hp_rs_gs_anthropic.format='binary'
 set homeproxy.hp_rs_gs_anthropic.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-anthropic.srs'
-set homeproxy.hp_rs_gs_anthropic.outbound=''
+set homeproxy.hp_rs_gs_anthropic.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_anthropic.update_interval='1d'
 set homeproxy.hp_rs_gs_gemini='ruleset'
 set homeproxy.hp_rs_gs_gemini.label='geosite-google-gemini'
@@ -318,7 +417,7 @@ set homeproxy.hp_rs_gs_gemini.enabled='1'
 set homeproxy.hp_rs_gs_gemini.type='remote'
 set homeproxy.hp_rs_gs_gemini.format='binary'
 set homeproxy.hp_rs_gs_gemini.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-google-gemini.srs'
-set homeproxy.hp_rs_gs_gemini.outbound=''
+set homeproxy.hp_rs_gs_gemini.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_gemini.update_interval='1d'
 set homeproxy.hp_rs_gs_cat_ai_notcn='ruleset'
 set homeproxy.hp_rs_gs_cat_ai_notcn.label='geosite-category-ai-!cn'
@@ -326,7 +425,7 @@ set homeproxy.hp_rs_gs_cat_ai_notcn.enabled='1'
 set homeproxy.hp_rs_gs_cat_ai_notcn.type='remote'
 set homeproxy.hp_rs_gs_cat_ai_notcn.format='binary'
 set homeproxy.hp_rs_gs_cat_ai_notcn.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-category-ai-%21cn.srs'
-set homeproxy.hp_rs_gs_cat_ai_notcn.outbound=''
+set homeproxy.hp_rs_gs_cat_ai_notcn.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_cat_ai_notcn.update_interval='1d'
 set homeproxy.hp_rs_gs_steam='ruleset'
 set homeproxy.hp_rs_gs_steam.label='geosite-steam'
@@ -334,7 +433,7 @@ set homeproxy.hp_rs_gs_steam.enabled='1'
 set homeproxy.hp_rs_gs_steam.type='remote'
 set homeproxy.hp_rs_gs_steam.format='binary'
 set homeproxy.hp_rs_gs_steam.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-steam.srs'
-set homeproxy.hp_rs_gs_steam.outbound=''
+set homeproxy.hp_rs_gs_steam.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_steam.update_interval='1d'
 set homeproxy.hp_rs_gs_cat_games='ruleset'
 set homeproxy.hp_rs_gs_cat_games.label='geosite-category-games'
@@ -342,7 +441,7 @@ set homeproxy.hp_rs_gs_cat_games.enabled='1'
 set homeproxy.hp_rs_gs_cat_games.type='remote'
 set homeproxy.hp_rs_gs_cat_games.format='binary'
 set homeproxy.hp_rs_gs_cat_games.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-category-games.srs'
-set homeproxy.hp_rs_gs_cat_games.outbound=''
+set homeproxy.hp_rs_gs_cat_games.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_cat_games.update_interval='1d'
 set homeproxy.hp_rs_gs_youtube='ruleset'
 set homeproxy.hp_rs_gs_youtube.label='geosite-youtube'
@@ -350,7 +449,7 @@ set homeproxy.hp_rs_gs_youtube.enabled='1'
 set homeproxy.hp_rs_gs_youtube.type='remote'
 set homeproxy.hp_rs_gs_youtube.format='binary'
 set homeproxy.hp_rs_gs_youtube.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-youtube.srs'
-set homeproxy.hp_rs_gs_youtube.outbound=''
+set homeproxy.hp_rs_gs_youtube.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_youtube.update_interval='1d'
 set homeproxy.hp_rs_gs_apple_tvplus='ruleset'
 set homeproxy.hp_rs_gs_apple_tvplus.label='geosite-apple-tvplus'
@@ -358,7 +457,7 @@ set homeproxy.hp_rs_gs_apple_tvplus.enabled='1'
 set homeproxy.hp_rs_gs_apple_tvplus.type='remote'
 set homeproxy.hp_rs_gs_apple_tvplus.format='binary'
 set homeproxy.hp_rs_gs_apple_tvplus.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-apple-tvplus.srs'
-set homeproxy.hp_rs_gs_apple_tvplus.outbound=''
+set homeproxy.hp_rs_gs_apple_tvplus.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_apple_tvplus.update_interval='1d'
 set homeproxy.hp_rs_gs_tiktok='ruleset'
 set homeproxy.hp_rs_gs_tiktok.label='geosite-tiktok'
@@ -366,7 +465,7 @@ set homeproxy.hp_rs_gs_tiktok.enabled='1'
 set homeproxy.hp_rs_gs_tiktok.type='remote'
 set homeproxy.hp_rs_gs_tiktok.format='binary'
 set homeproxy.hp_rs_gs_tiktok.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-tiktok.srs'
-set homeproxy.hp_rs_gs_tiktok.outbound=''
+set homeproxy.hp_rs_gs_tiktok.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_tiktok.update_interval='1d'
 set homeproxy.hp_rs_gs_netflix='ruleset'
 set homeproxy.hp_rs_gs_netflix.label='geosite-netflix'
@@ -374,7 +473,7 @@ set homeproxy.hp_rs_gs_netflix.enabled='1'
 set homeproxy.hp_rs_gs_netflix.type='remote'
 set homeproxy.hp_rs_gs_netflix.format='binary'
 set homeproxy.hp_rs_gs_netflix.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-netflix.srs'
-set homeproxy.hp_rs_gs_netflix.outbound=''
+set homeproxy.hp_rs_gs_netflix.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_netflix.update_interval='1d'
 set homeproxy.hp_rs_gi_netflix='ruleset'
 set homeproxy.hp_rs_gi_netflix.label='geoip-netflix'
@@ -382,7 +481,7 @@ set homeproxy.hp_rs_gi_netflix.enabled='1'
 set homeproxy.hp_rs_gi_netflix.type='remote'
 set homeproxy.hp_rs_gi_netflix.format='binary'
 set homeproxy.hp_rs_gi_netflix.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geoip@rule-set/geoip-netflix.srs'
-set homeproxy.hp_rs_gi_netflix.outbound=''
+set homeproxy.hp_rs_gi_netflix.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gi_netflix.update_interval='1d'
 set homeproxy.hp_rs_gs_disney='ruleset'
 set homeproxy.hp_rs_gs_disney.label='geosite-disney'
@@ -390,7 +489,7 @@ set homeproxy.hp_rs_gs_disney.enabled='1'
 set homeproxy.hp_rs_gs_disney.type='remote'
 set homeproxy.hp_rs_gs_disney.format='binary'
 set homeproxy.hp_rs_gs_disney.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-disney.srs'
-set homeproxy.hp_rs_gs_disney.outbound=''
+set homeproxy.hp_rs_gs_disney.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_disney.update_interval='1d'
 set homeproxy.hp_rs_gs_hbo='ruleset'
 set homeproxy.hp_rs_gs_hbo.label='geosite-hbo'
@@ -398,7 +497,7 @@ set homeproxy.hp_rs_gs_hbo.enabled='1'
 set homeproxy.hp_rs_gs_hbo.type='remote'
 set homeproxy.hp_rs_gs_hbo.format='binary'
 set homeproxy.hp_rs_gs_hbo.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-hbo.srs'
-set homeproxy.hp_rs_gs_hbo.outbound=''
+set homeproxy.hp_rs_gs_hbo.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_hbo.update_interval='1d'
 set homeproxy.hp_rs_gs_primevideo='ruleset'
 set homeproxy.hp_rs_gs_primevideo.label='geosite-primevideo'
@@ -406,7 +505,7 @@ set homeproxy.hp_rs_gs_primevideo.enabled='1'
 set homeproxy.hp_rs_gs_primevideo.type='remote'
 set homeproxy.hp_rs_gs_primevideo.format='binary'
 set homeproxy.hp_rs_gs_primevideo.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-primevideo.srs'
-set homeproxy.hp_rs_gs_primevideo.outbound=''
+set homeproxy.hp_rs_gs_primevideo.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_primevideo.update_interval='1d'
 set homeproxy.hp_rs_gs_spotify='ruleset'
 set homeproxy.hp_rs_gs_spotify.label='geosite-spotify'
@@ -414,7 +513,7 @@ set homeproxy.hp_rs_gs_spotify.enabled='1'
 set homeproxy.hp_rs_gs_spotify.type='remote'
 set homeproxy.hp_rs_gs_spotify.format='binary'
 set homeproxy.hp_rs_gs_spotify.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-spotify.srs'
-set homeproxy.hp_rs_gs_spotify.outbound=''
+set homeproxy.hp_rs_gs_spotify.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_spotify.update_interval='1d'
 set homeproxy.hp_rs_gs_bahamut='ruleset'
 set homeproxy.hp_rs_gs_bahamut.label='geosite-bahamut'
@@ -422,7 +521,7 @@ set homeproxy.hp_rs_gs_bahamut.enabled='1'
 set homeproxy.hp_rs_gs_bahamut.type='remote'
 set homeproxy.hp_rs_gs_bahamut.format='binary'
 set homeproxy.hp_rs_gs_bahamut.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-bahamut.srs'
-set homeproxy.hp_rs_gs_bahamut.outbound=''
+set homeproxy.hp_rs_gs_bahamut.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_bahamut.update_interval='1d'
 set homeproxy.hp_rs_gs_geolocation_notcn='ruleset'
 set homeproxy.hp_rs_gs_geolocation_notcn.label='geosite-geolocation-!cn'
@@ -430,7 +529,7 @@ set homeproxy.hp_rs_gs_geolocation_notcn.enabled='1'
 set homeproxy.hp_rs_gs_geolocation_notcn.type='remote'
 set homeproxy.hp_rs_gs_geolocation_notcn.format='binary'
 set homeproxy.hp_rs_gs_geolocation_notcn.url='https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-%21cn.srs'
-set homeproxy.hp_rs_gs_geolocation_notcn.outbound=''
+set homeproxy.hp_rs_gs_geolocation_notcn.outbound='$RN_PROXY'
 set homeproxy.hp_rs_gs_geolocation_notcn.update_interval='1d'
 set homeproxy.dns_china='dns_server'
 set homeproxy.dns_china.label='china-dns'
@@ -451,7 +550,7 @@ set homeproxy.dns_proxy.address='8.8.8.8'
 set homeproxy.dns_proxy.port='443'
 set homeproxy.dns_proxy.path='/dns-query'
 set homeproxy.dns_proxy.tls_server_name='dns.google'
-set homeproxy.dns_proxy.outbound=''
+set homeproxy.dns_proxy.outbound='$RN_PROXY'
 set homeproxy.dns_proxy.address_resolver='default-dns'
 set homeproxy.dns_proxy.address_strategy='prefer_ipv4'
 set homeproxy.dns_china2='dns_server'
@@ -484,7 +583,7 @@ set homeproxy.dns_proxy2.address='1.1.1.1'
 set homeproxy.dns_proxy2.port='443'
 set homeproxy.dns_proxy2.path='/dns-query'
 set homeproxy.dns_proxy2.tls_server_name='one.one.one.one'
-set homeproxy.dns_proxy2.outbound=''
+set homeproxy.dns_proxy2.outbound='$RN_PROXY'
 set homeproxy.dns_proxy2.address_resolver='default-dns'
 set homeproxy.dns_proxy2.address_strategy='prefer_ipv4'
 set homeproxy.dns_proxy3='dns_server'
@@ -495,7 +594,7 @@ set homeproxy.dns_proxy3.address='9.9.9.9'
 set homeproxy.dns_proxy3.port='443'
 set homeproxy.dns_proxy3.path='/dns-query'
 set homeproxy.dns_proxy3.tls_server_name='dns.quad9.net'
-set homeproxy.dns_proxy3.outbound=''
+set homeproxy.dns_proxy3.outbound='$RN_PROXY'
 set homeproxy.dns_proxy3.address_resolver='default-dns'
 set homeproxy.dns_proxy3.address_strategy='prefer_ipv4'
 set homeproxy.dr_01_direct_rs='dns_rule'
@@ -553,14 +652,14 @@ add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_anthropic'
 add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_gemini'
 add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_cat_ai_notcn'
 set homeproxy.rr_03_ai_rs.action='route'
-set homeproxy.rr_03_ai_rs.outbound='$RR_AI_OUT'
+set homeproxy.rr_03_ai_rs.outbound='$RN_AI'
 set homeproxy.rr_04_social_rs='routing_rule'
 set homeproxy.rr_04_social_rs.label='social-规则集'
 set homeproxy.rr_04_social_rs.enabled='1'
 set homeproxy.rr_04_social_rs.mode='default'
 add_list homeproxy.rr_04_social_rs.rule_set='hp_rs_gs_tiktok'
 set homeproxy.rr_04_social_rs.action='route'
-set homeproxy.rr_04_social_rs.outbound='$RR_SOCIAL_OUT'
+set homeproxy.rr_04_social_rs.outbound='$RN_SOCIAL'
 set homeproxy.rr_05_media_rs='routing_rule'
 set homeproxy.rr_05_media_rs.label='media-规则集'
 set homeproxy.rr_05_media_rs.enabled='1'
@@ -575,36 +674,27 @@ add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_primevideo'
 add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_spotify'
 add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_bahamut'
 set homeproxy.rr_05_media_rs.action='route'
-set homeproxy.rr_05_media_rs.outbound='$RR_MEDIA_OUT'
+set homeproxy.rr_05_media_rs.outbound='$RN_MEDIA'
 set homeproxy.rr_06_geolocation_notcn='routing_rule'
 set homeproxy.rr_06_geolocation_notcn.label='proxy-国外规则集'
 set homeproxy.rr_06_geolocation_notcn.enabled='1'
 set homeproxy.rr_06_geolocation_notcn.mode='default'
 add_list homeproxy.rr_06_geolocation_notcn.rule_set='hp_rs_gs_geolocation_notcn'
 set homeproxy.rr_06_geolocation_notcn.action='route'
-set homeproxy.rr_06_geolocation_notcn.outbound='$RR_PROXY_OUT'
+set homeproxy.rr_06_geolocation_notcn.outbound='$RN_PROXY'
 UCI_BATCH
 [ $? -eq 0 ] || rollback
 
 uci commit homeproxy || rollback
 say "25 个规则集、6 条路由规则、DNS 服务器和 DNS 规则已写入。"
 
-if [ "$OLD_DEFAULT" = "nil" ] || [ -z "$RR_AI_OUT" ] || [ -z "$RR_SOCIAL_OUT" ] || [ -z "$RR_MEDIA_OUT" ] || [ -z "$RR_PROXY_OUT" ]; then
-	say "[下一步] 路由节点由你手动创建，脚本没有重启服务。"
-	say "去 LuCI：1) 路由节点页建你的路由节点并选节点；"
-	say "        2) 路由规则页给 ai/social/media/proxy 规则选出站（你的路由节点）；"
-	say "        3) 路由设置里选默认出站，保存并应用后服务自动重启。"
-	say "回滚: cp $BAK $CFG && $INIT restart"
-	exit 0
-fi
-
 if [ "${HP_NO_RESTART:-0}" = "1" ]; then
-	say "[OK] 默认出站 $OLD_DEFAULT 已保留，已按 HP_NO_RESTART=1 跳过重启。"
+	say "[OK] 已按 HP_NO_RESTART=1 跳过重启，手动执行 $INIT restart 生效。"
 	say "回滚: cp $BAK $CFG && $INIT restart"
 	exit 0
 fi
 
-say "默认出站 $OLD_DEFAULT 已保留，重启 HomeProxy..."
+say "重启 HomeProxy..."
 "$INIT" restart >/dev/null 2>&1
 sleep 6
 if pidof sing-box >/dev/null 2>&1; then

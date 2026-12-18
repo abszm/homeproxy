@@ -45,7 +45,7 @@
 #     没指定且没有上次的选择时脚本报错退出，不会自己乱分配。
 set -u
 
-SCRIPT_VERSION="2026.12.18-13"
+SCRIPT_VERSION="2026.12.18-14"
 CFG="${HP_CFG:-/etc/config/homeproxy}"
 INIT="${HP_INIT:-/etc/init.d/homeproxy}"
 
@@ -747,13 +747,18 @@ fi
 
 say "重启 HomeProxy..."
 "$INIT" restart >/dev/null 2>&1
-sleep 6
+i=0
+while [ "$i" -lt 15 ]; do
+	pidof sing-box >/dev/null 2>&1 && break
+	sleep 2
+	i=$((i + 1))
+done
 if pidof sing-box >/dev/null 2>&1; then
 	say "[OK] sing-box 已运行。"
 	say "回滚: cp $BAK $CFG && $INIT restart"
 else
-	say "[FAIL] sing-box 没起来，最近日志:"
-	tail -20 /var/run/homeproxy/homeproxy.log 2>/dev/null
+	say "[FAIL] sing-box 30 秒内没起来，最近日志:"
+	tail -5 /var/run/homeproxy/homeproxy.log 2>/dev/null
 	tail -20 /var/run/homeproxy/sing-box-c.log 2>/dev/null
 	say "回滚并恢复网络..."
 	cp "$BAK" "$CFG"

@@ -46,7 +46,7 @@
 #     没指定且没有上次的选择时脚本报错退出，不会自己乱分配。
 set -u
 
-SCRIPT_VERSION="2026.12.18-10"
+SCRIPT_VERSION="2026.12.18-11"
 CFG="${HP_CFG:-/etc/config/homeproxy}"
 INIT="${HP_INIT:-/etc/init.d/homeproxy}"
 
@@ -352,6 +352,11 @@ for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[
 		say "提醒: DNS 规则 $s 的服务器不存在，已禁用（不删除）"
 		uci set "homeproxy.$s.enabled=0"
 	fi
+done
+
+# 规则集只用这 25 个：先删掉现有的全部规则集（包括手动建的）
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=ruleset$/ {print $2}'); do
+	uci -q delete "homeproxy.$s"
 done
 
 # 清脚本旧配置，但保留要复用的路由节点

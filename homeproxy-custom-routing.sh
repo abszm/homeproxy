@@ -46,7 +46,7 @@
 #     没指定且没有上次的选择时脚本报错退出，不会自己乱分配。
 set -u
 
-SCRIPT_VERSION="2026.12.18-8"
+SCRIPT_VERSION="2026.12.18-9"
 CFG="${HP_CFG:-/etc/config/homeproxy}"
 INIT="${HP_INIT:-/etc/init.d/homeproxy}"
 
@@ -300,6 +300,59 @@ rollback() {
 	"$INIT" restart >/dev/null 2>&1
 	exit 1
 }
+
+# 禁用残留的坏配置（否则生成配置直接崩）：空 URLTest 路由节点、
+# 指向不存在节点的路由节点、地址为空的 DNS 服务器、
+# 出站/服务器不存在的手动规则。只禁用不删除，可在 LuCI 里恢复。
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=routing_node$/ {print $2}'); do
+	[ "$(uci -q get "homeproxy.$s.enabled" 2>/dev/null)" = "1" ] || continue
+	n=$(uci -q get "homeproxy.$s.node" 2>/dev/null)
+	if [ "$n" = "urltest" ]; then
+		if [ -z "$(uci -q get "homeproxy.$s.urltest_nodes" 2>/dev/null)" ]; then
+			say "提醒: 路由节点 $s 是空 URLTest，已禁用（不删除）"
+			uci set "homeproxy.$s.enabled=0"
+		fi
+	elif [ -z "$n" ] || [ "$(uci -q get "homeproxy.$n" 2>/dev/null)" != "node" ]; then
+		say "提醒: 路由节点 $s 指向的节点不存在，已禁用（不删除）"
+		uci set "homeproxy.$s.enabled=0"
+	fi
+done
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=dns_server$/ {print $2}'); do
+	[ "$(uci -q get "homeproxy.$s.enabled" 2>/dev/null)" = "1" ] || continue
+	if [ -z "$(uci -q get "homeproxy.$s.address" 2>/dev/null)" ]; then
+		say "提醒: DNS 服务器 $s 地址为空，已禁用（不删除）"
+		uci set "homeproxy.$s.enabled=0"
+	fi
+done
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=routing_rule$/ {print $2}'); do
+	case "$s" in rr_*) continue ;; esac
+	[ "$(uci -q get "homeproxy.$s.enabled" 2>/dev/null)" = "1" ] || continue
+	o=$(uci -q get "homeproxy.$s.outbound" 2>/dev/null)
+	case " $SEEN_RNS " in *" $o "*) continue ;; esac
+	case "$o" in
+		direct-out|any-out) ;;
+		'')
+			say "提醒: 路由规则 $s 没选出站，已禁用（不删除）"
+			uci set "homeproxy.$s.enabled=0"
+			;;
+		*)
+			if [ "$(uci -q get "homeproxy.$o" 2>/dev/null)" != "routing_node" ]; then
+				say "提醒: 路由规则 $s 的出站不存在，已禁用（不删除）"
+				uci set "homeproxy.$s.enabled=0"
+			fi
+			;;
+	esac
+done
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=dns_rule$/ {print $2}'); do
+	case "$s" in dr_*) continue ;; esac
+	[ "$(uci -q get "homeproxy.$s.enabled" 2>/dev/null)" = "1" ] || continue
+	srv=$(uci -q get "homeproxy.$s.server" 2>/dev/null)
+	case "$srv" in dns_china|dns_china2|dns_china_doh|dns_proxy|dns_proxy2|dns_proxy3) continue ;; esac
+	if [ -z "$srv" ] || [ "$(uci -q get "homeproxy.$srv" 2>/dev/null)" != "dns_server" ]; then
+		say "提醒: DNS 规则 $s 的服务器不存在，已禁用（不删除）"
+		uci set "homeproxy.$s.enabled=0"
+	fi
+done
 
 # 清脚本旧配置，但保留要复用的路由节点
 for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.(hp_rs_|rs_geosite_cn|dns_china|dns_proxy|dr_|rr_|rn_[^.=]*)[^.=]*=/ {print $2}'); do

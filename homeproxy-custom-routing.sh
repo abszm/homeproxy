@@ -1,10 +1,10 @@
 #!/bin/sh
 # HomeProxy 官方原版：25 个规则集 + DNS 配置脚本
 #
-# 脚本只写三样：25 个远程规则集、DNS 服务器、DNS 规则，外加 custom
-# 模式的路由/DNS 基础设置。路由节点和路由规则不归脚本管，由你自己在
-# LuCI 里手动创建：建好路由节点后，建路由规则把规则集分配到你的
-# 路由节点，再在路由设置里选默认出站，保存并应用。
+# 脚本写四样：25 个远程规则集、路由规则、DNS 服务器、DNS 规则，外加
+# custom 模式的基础设置。路由节点由你自己在 LuCI 里手动创建：路由规则
+# 的直连类已定好，其余规则的出站指向你的路由节点（只有一个时自动绑，
+# 多个时在 LuCI 路由规则页逐条选），再选默认出站，保存并应用。
 #
 # 25 个规则集（经默认出站下载，每天更新）：
 #   私有：geosite-private、geoip-private
@@ -38,13 +38,13 @@
 #   HP_NO_RESTART=1 加在命令前：只写配置不重启。
 #
 # 注意：
-#   - 重跑只重写脚本自己的规则集/DNS，并清掉旧版本脚本建的
+#   - 重跑只重写脚本自己的规则集/路由规则/DNS，并清掉旧版本脚本建的
 #     ai/social/media/proxy 路由节点和域名规则；你手动建的路由节点、
 #     路由规则、节点本身、访问控制都不动。写之前自动备份。
 #   - 还没手动建路由节点/没选默认出站时脚本不重启服务。
 set -u
 
-SCRIPT_VERSION="2026.12.18-5"
+SCRIPT_VERSION="2026.12.18-6"
 CFG="${HP_CFG:-/etc/config/homeproxy}"
 INIT="${HP_INIT:-/etc/init.d/homeproxy}"
 
@@ -174,6 +174,38 @@ rollback() {
 	"$INIT" restart >/dev/null 2>&1
 	exit 1
 }
+
+# 路由规则出站：保留上次选的；没选过且只有一个手动路由节点时自动绑它
+MANUAL_RNS=""
+for s in $(uci -q show homeproxy 2>/dev/null | awk -F'[.=]' '$0 ~ /^homeproxy\.[^.=]+=routing_node$/ {print $2}'); do
+	case "$s" in
+		rn_ai|rn_social|rn_media|rn_proxy) ;;
+		*) MANUAL_RNS="$MANUAL_RNS $s" ;;
+	esac
+done
+MANUAL_RN_COUNT=0
+MANUAL_RN_FIRST=""
+for s in $MANUAL_RNS; do
+	MANUAL_RN_COUNT=$((MANUAL_RN_COUNT + 1))
+	[ -z "$MANUAL_RN_FIRST" ] && MANUAL_RN_FIRST="$s"
+done
+pick_outbound() {
+	for old in "$@"; do
+		if [ -n "$old" ] && [ "$(uci -q get "homeproxy.$old" 2>/dev/null)" = "routing_node" ]; then
+			echo "$old"
+			return
+		fi
+	done
+	if [ "$MANUAL_RN_COUNT" -eq 1 ]; then
+		echo "$MANUAL_RN_FIRST"
+	else
+		echo ""
+	fi
+}
+RR_AI_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_03_ai_rs.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_07_ai_rs.outbound 2>/dev/null)")
+RR_SOCIAL_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_04_social_rs.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_09_social_rs.outbound 2>/dev/null)")
+RR_MEDIA_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_05_media_rs.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_12_media_rs.outbound 2>/dev/null)")
+RR_PROXY_OUT=$(pick_outbound "$(uci -q get homeproxy.rr_06_geolocation_notcn.outbound 2>/dev/null)" "$(uci -q get homeproxy.rr_16_geolocation_notcn.outbound 2>/dev/null)")
 
 clean_script_sections
 
@@ -490,16 +522,77 @@ set homeproxy.dr_02_geolocation_notcn.action='route'
 set homeproxy.dr_02_geolocation_notcn.server='dns_proxy'
 set homeproxy.dr_02_geolocation_notcn.domain_strategy='prefer_ipv4'
 set homeproxy.dr_02_geolocation_notcn.dns_disable_cache='0'
+set homeproxy.rr_01_private_rs='routing_rule'
+set homeproxy.rr_01_private_rs.label='direct-私有规则集'
+set homeproxy.rr_01_private_rs.enabled='1'
+set homeproxy.rr_01_private_rs.mode='default'
+add_list homeproxy.rr_01_private_rs.rule_set='hp_rs_gs_private'
+add_list homeproxy.rr_01_private_rs.rule_set='hp_rs_gi_private'
+set homeproxy.rr_01_private_rs.action='route'
+set homeproxy.rr_01_private_rs.outbound='direct-out'
+set homeproxy.rr_02_direct_rs='routing_rule'
+set homeproxy.rr_02_direct_rs.label='direct-国内游戏/下载/Tracker/国内AI/游戏'
+set homeproxy.rr_02_direct_rs.enabled='1'
+set homeproxy.rr_02_direct_rs.mode='default'
+add_list homeproxy.rr_02_direct_rs.rule_set='hp_rs_gs_cat_games_cn'
+add_list homeproxy.rr_02_direct_rs.rule_set='hp_rs_gs_cat_game_dl'
+add_list homeproxy.rr_02_direct_rs.rule_set='hp_rs_gs_cat_public_tracker'
+add_list homeproxy.rr_02_direct_rs.rule_set='hp_rs_gs_cat_ai_cn'
+add_list homeproxy.rr_02_direct_rs.rule_set='hp_rs_gs_steam'
+add_list homeproxy.rr_02_direct_rs.rule_set='hp_rs_gs_cat_games'
+set homeproxy.rr_02_direct_rs.action='route'
+set homeproxy.rr_02_direct_rs.outbound='direct-out'
+set homeproxy.rr_03_ai_rs='routing_rule'
+set homeproxy.rr_03_ai_rs.label='ai-规则集'
+set homeproxy.rr_03_ai_rs.enabled='1'
+set homeproxy.rr_03_ai_rs.mode='default'
+add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_xai'
+add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_openai'
+add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_bing'
+add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_anthropic'
+add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_gemini'
+add_list homeproxy.rr_03_ai_rs.rule_set='hp_rs_gs_cat_ai_notcn'
+set homeproxy.rr_03_ai_rs.action='route'
+set homeproxy.rr_03_ai_rs.outbound='$RR_AI_OUT'
+set homeproxy.rr_04_social_rs='routing_rule'
+set homeproxy.rr_04_social_rs.label='social-规则集'
+set homeproxy.rr_04_social_rs.enabled='1'
+set homeproxy.rr_04_social_rs.mode='default'
+add_list homeproxy.rr_04_social_rs.rule_set='hp_rs_gs_tiktok'
+set homeproxy.rr_04_social_rs.action='route'
+set homeproxy.rr_04_social_rs.outbound='$RR_SOCIAL_OUT'
+set homeproxy.rr_05_media_rs='routing_rule'
+set homeproxy.rr_05_media_rs.label='media-规则集'
+set homeproxy.rr_05_media_rs.enabled='1'
+set homeproxy.rr_05_media_rs.mode='default'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_youtube'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_apple_tvplus'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_netflix'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gi_netflix'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_disney'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_hbo'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_primevideo'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_spotify'
+add_list homeproxy.rr_05_media_rs.rule_set='hp_rs_gs_bahamut'
+set homeproxy.rr_05_media_rs.action='route'
+set homeproxy.rr_05_media_rs.outbound='$RR_MEDIA_OUT'
+set homeproxy.rr_06_geolocation_notcn='routing_rule'
+set homeproxy.rr_06_geolocation_notcn.label='proxy-国外规则集'
+set homeproxy.rr_06_geolocation_notcn.enabled='1'
+set homeproxy.rr_06_geolocation_notcn.mode='default'
+add_list homeproxy.rr_06_geolocation_notcn.rule_set='hp_rs_gs_geolocation_notcn'
+set homeproxy.rr_06_geolocation_notcn.action='route'
+set homeproxy.rr_06_geolocation_notcn.outbound='$RR_PROXY_OUT'
 UCI_BATCH
 [ $? -eq 0 ] || rollback
 
 uci commit homeproxy || rollback
-say "25 个规则集、DNS 服务器和 DNS 规则已写入。"
+say "25 个规则集、6 条路由规则、DNS 服务器和 DNS 规则已写入。"
 
-if [ "$OLD_DEFAULT" = "nil" ]; then
+if [ "$OLD_DEFAULT" = "nil" ] || [ -z "$RR_AI_OUT" ] || [ -z "$RR_SOCIAL_OUT" ] || [ -z "$RR_MEDIA_OUT" ] || [ -z "$RR_PROXY_OUT" ]; then
 	say "[下一步] 路由节点由你手动创建，脚本没有重启服务。"
 	say "去 LuCI：1) 路由节点页建你的路由节点并选节点；"
-	say "        2) 路由规则页建规则，把规则集分配到你的路由节点；"
+	say "        2) 路由规则页给 ai/social/media/proxy 规则选出站（你的路由节点）；"
 	say "        3) 路由设置里选默认出站，保存并应用后服务自动重启。"
 	say "回滚: cp $BAK $CFG && $INIT restart"
 	exit 0

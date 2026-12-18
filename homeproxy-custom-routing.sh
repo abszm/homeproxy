@@ -46,7 +46,7 @@
 #     没指定且没有上次的选择时脚本报错退出，不会自己乱分配。
 set -u
 
-SCRIPT_VERSION="2026.12.18-11"
+SCRIPT_VERSION="2026.12.18-12"
 CFG="${HP_CFG:-/etc/config/homeproxy}"
 INIT="${HP_INIT:-/etc/init.d/homeproxy}"
 
@@ -752,6 +752,43 @@ if [ "${HP_NO_RESTART:-0}" = "1" ]; then
 	exit 0
 fi
 
+# 恢复网络：停服务、清 dnsmasq 重定向和防火墙残留
+restore_network() {
+	"$INIT" stop >/dev/null 2>&1
+	find /tmp -name 'redirect-dns.conf' -path '*homeproxy*' -exec rm -f {} \; 2>/dev/null
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	fw4 reload >/dev/null 2>&1 || /etc/init.d/firewall restart >/dev/null 2>&1
+}
+
+# 先生成配置并校验，校验不过不重启、不碰防火墙，直接回滚恢复网络
+UCODE="${HP_UCODE:-ucode}"
+SINGBOX="${HP_SINGBOX:-/usr/bin/sing-box}"
+GENERATE="${HP_GENERATE:-/etc/homeproxy/scripts/generate_client.uc}"
+RUN_DIR="${HP_RUN_DIR:-/var/run/homeproxy}"
+if command -v "$UCODE" >/dev/null 2>&1 && [ -x "$SINGBOX" ] && [ -f "$GENERATE" ]; then
+	mkdir -p "$RUN_DIR"
+	rm -f "$RUN_DIR/sing-box-c.json"
+	if ! "$UCODE" -S "$GENERATE" >/tmp/homeproxy-generate.log 2>&1 || [ ! -e "$RUN_DIR/sing-box-c.json" ]; then
+		say "[FAIL] 配置生成失败，日志:"
+		tail -20 /tmp/homeproxy-generate.log 2>/dev/null
+		say "回滚并恢复网络..."
+		cp "$BAK" "$CFG"
+		restore_network
+		exit 1
+	fi
+	if ! "$SINGBOX" check --config "$RUN_DIR/sing-box-c.json" >/tmp/homeproxy-check.log 2>&1; then
+		say "[FAIL] sing-box 配置校验失败，日志:"
+		tail -20 /tmp/homeproxy-check.log 2>/dev/null
+		say "回滚并恢复网络..."
+		cp "$BAK" "$CFG"
+		restore_network
+		exit 1
+	fi
+	say "配置生成和 sing-box 校验都通过。"
+else
+	say "提醒: 找不到 ucode/sing-box，跳过预校验。"
+fi
+
 say "重启 HomeProxy..."
 "$INIT" restart >/dev/null 2>&1
 sleep 6
@@ -762,5 +799,8 @@ else
 	say "[FAIL] sing-box 没起来，最近日志:"
 	tail -20 /var/run/homeproxy/homeproxy.log 2>/dev/null
 	tail -20 /var/run/homeproxy/sing-box-c.log 2>/dev/null
-	rollback
+	say "回滚并恢复网络..."
+	cp "$BAK" "$CFG"
+	restore_network
+	exit 1
 fi
